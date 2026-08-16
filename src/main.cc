@@ -4,6 +4,8 @@
 #include <avr/io.h>
 #include <avr/sleep.h>
 
+#include "em4100.hpp"
+
 #ifndef TAG_CUSTOMER_CODE
 #error "TAG_CUSTOMER_CODE must be defined in platformio.ini"
 #endif
@@ -25,8 +27,8 @@ namespace tag_cfg {
 // EM4100/EM-Marine compatible 40-bit payload.
 constexpr uint8_t kCustomerCode = static_cast<uint8_t>(TAG_CUSTOMER_CODE);
 constexpr uint32_t kSerialNumber = static_cast<uint32_t>(TAG_SERIAL_NUMBER);
-static_assert(TAG_CUSTOMER_CODE <= UINT8_MAX);
-static_assert(TAG_SERIAL_NUMBER <= UINT32_MAX);
+static_assert(TAG_CUSTOMER_CODE >= 0 && TAG_CUSTOMER_CODE <= UINT8_MAX);
+static_assert(TAG_SERIAL_NUMBER >= 0 && TAG_SERIAL_NUMBER <= UINT32_MAX);
 } // namespace tag_cfg
 
 namespace pin_cfg {
@@ -39,21 +41,26 @@ namespace field_cfg {
 constexpr uint8_t kSamples = 32;
 constexpr uint8_t kMinHighSamples = 24;
 constexpr uint8_t kSampleMicros = 50;
-constexpr uint8_t kFramesPerCheck = 32;
+constexpr uint8_t kBoundarySamples = 4;
+constexpr uint8_t kMinBoundaryHighSamples = 3;
+constexpr uint8_t kBoundarySampleMicros = 32;
 constexpr uint8_t kMaxConsecutiveMisses = 2;
 static_assert(kMinHighSamples <= kSamples);
+static_assert(kMinBoundaryHighSamples <= kBoundarySamples);
 static_assert(kMaxConsecutiveMisses > 0);
 } // namespace field_cfg
 
 namespace modulation_cfg {
-constexpr uint8_t kFrameBits = 64;
-constexpr uint8_t kFrameBytes = kFrameBits / 8;
-constexpr uint16_t kFrameHalfBits = kFrameBits * 2;
 constexpr uint16_t kHalfBitMicros = 256; // RF/64 at 125 kHz
-constexpr uint16_t kHalfBitTimerTicks = (F_CPU / 1000000UL) * kHalfBitMicros;
-static_assert((kFrameBits % 8) == 0);
-static_assert(kFrameHalfBits <= UINT8_MAX);
-static_assert(kHalfBitTimerTicks <= UINT16_MAX);
+static_assert((field_cfg::kBoundarySamples - 1U) * field_cfg::kBoundarySampleMicros < kHalfBitMicros,
+              "Boundary field sampling must finish before the next half-bit interrupt");
+constexpr uint32_t kHalfBitTimerTickNumerator = F_CPU * static_cast<uint32_t>(kHalfBitMicros);
+static_assert((kHalfBitTimerTickNumerator % 1000000UL) == 0,
+              "F_CPU must produce an integral 256 us TCB period");
+constexpr uint32_t kHalfBitTimerTicks = kHalfBitTimerTickNumerator / 1000000UL;
+static_assert(kHalfBitTimerTicks > 0);
+static_assert(kHalfBitTimerTicks <= (static_cast<uint32_t>(UINT16_MAX) + 1UL));
+constexpr uint16_t kHalfBitTimerTop = static_cast<uint16_t>(kHalfBitTimerTicks - 1UL);
 } // namespace modulation_cfg
 
 namespace led_cfg {
@@ -76,42 +83,13 @@ static_assert(kFramesPerStep > 0);
 static_assert(kFadeOutDutyStep > 0);
 } // namespace led_cfg
 
-struct Em4100Frame
-{
-  uint8_t bytes[modulation_cfg::kFrameBytes];
-
-  void clear()
-  {
-    for (uint8_t &byte : bytes) {
-      byte = 0;
-    }
-  }
-
-  bool getBit(uint8_t index) const
-  {
-    const uint8_t mask = static_cast<uint8_t>(0x80 >> (index & 0x07));
-    return (bytes[index >> 3] & mask) != 0;
-  }
-
-  void setBit(uint8_t index, bool value)
-  {
-    const uint8_t mask = static_cast<uint8_t>(0x80 >> (index & 0x07));
-    uint8_t &byte = bytes[index >> 3];
-    if (value) {
-      byte |= mask;
-    } else {
-      byte &= ~mask;
-    }
-  }
-};
-
 struct RuntimeState
 {
   bool transmitting;
   uint8_t fieldMisses;
 };
 
-Em4100Frame g_frame = {};
+constexpr em4100::Frame kFrame = em4100::buildFrame(tag_cfg::kCustomerCode, tag_cfg::kSerialNumber);
 RuntimeState g_runtime = {};
 
 namespace status_led {
@@ -241,11 +219,10 @@ namespace modulator {
 
 struct ModulatorState
 {
-  const Em4100Frame *activeFrame;
+  const em4100::Frame *activeFrame;
   uint8_t nextBit;
-  uint8_t framesRemaining;
+  uint8_t completedFrames;
   bool nextSecondHalf;
-  bool finishing;
   bool running;
 };
 
@@ -271,7 +248,7 @@ void configureTimer()
   TCB0.CTRLA = 0;
   TCB0.CTRLB = TCB_CNTMODE_INT_gc;
   TCB0.EVCTRL = 0;
-  TCB0.CCMP = modulation_cfg::kHalfBitTimerTicks;
+  TCB0.CCMP = modulation_cfg::kHalfBitTimerTop;
   TCB0.CNT = 0;
   TCB0.INTCTRL = 0;
   TCB0.INTFLAGS = TCB_CAPT_bm;
@@ -294,12 +271,7 @@ void setManchesterHalf(bool bit, bool secondHalf)
 
 void advanceManchesterHalf()
 {
-  if (g_state.finishing) {
-    stopTimer();
-    return;
-  }
-
-  const Em4100Frame *frame = g_state.activeFrame;
+  const em4100::Frame *frame = g_state.activeFrame;
   const bool bit = frame->getBit(g_state.nextBit);
   setManchesterHalf(bit, g_state.nextSecondHalf);
 
@@ -307,24 +279,26 @@ void advanceManchesterHalf()
     g_state.nextSecondHalf = false;
     ++g_state.nextBit;
 
-    if (g_state.nextBit >= modulation_cfg::kFrameBits) {
+    if (g_state.nextBit >= em4100::kFrameBits) {
       g_state.nextBit = 0;
       status_led::handleFrameTick();
-      --g_state.framesRemaining;
-      g_state.finishing = g_state.framesRemaining == 0;
+      if (g_state.completedFrames < UINT8_MAX) {
+        ++g_state.completedFrames;
+      }
     }
   } else {
     g_state.nextSecondHalf = true;
   }
 }
 
-void idleUntilBurstDone()
+void idleUntilFrameDone()
 {
   set_sleep_mode(SLEEP_MODE_IDLE);
 
   while (true) {
     cli();
-    if (!g_state.running) {
+    if (g_state.completedFrames != 0) {
+      --g_state.completedFrames;
       sleep_disable();
       sei();
       return;
@@ -337,18 +311,13 @@ void idleUntilBurstDone()
   }
 }
 
-void sendFrames(const Em4100Frame &frame, uint8_t frameCount)
+void start(const em4100::Frame &frame)
 {
-  if (frameCount == 0) {
-    return;
-  }
-
   cli();
   g_state.activeFrame = &frame;
   g_state.nextBit = 0;
-  g_state.framesRemaining = frameCount;
+  g_state.completedFrames = 0;
   g_state.nextSecondHalf = true;
-  g_state.finishing = false;
   g_state.running = true;
 
   setManchesterHalf(frame.getBit(0), false);
@@ -357,8 +326,20 @@ void sendFrames(const Em4100Frame &frame, uint8_t frameCount)
   TCB0.INTCTRL = TCB_CAPTEI_bm;
   TCB0.CTRLA = TCB_CLKSEL_CLKDIV1_gc | TCB_ENABLE_bm;
   sei();
+}
 
-  idleUntilBurstDone();
+void waitForFrame()
+{
+  idleUntilFrameDone();
+}
+
+void stop()
+{
+  cli();
+  stopTimer();
+  g_state.activeFrame = nullptr;
+  g_state.completedFrames = 0;
+  sei();
 }
 
 void handleTimerInterrupt()
@@ -402,6 +383,26 @@ bool isPresent()
   return false;
 }
 
+bool isPresentAtFrameBoundary()
+{
+  uint8_t highSamples = 0;
+
+  // The EM4100 stop bit (0) followed by the first header bit (1) keeps
+  // MOD_OUT inactive for 512 us. Stay in the first part of that valid
+  // Manchester interval so sampling cannot add a modulation gap.
+  for (uint8_t i = 0; i < field_cfg::kBoundarySamples; ++i) {
+    if (readInput()) {
+      ++highSamples;
+    }
+
+    if ((i + 1U) < field_cfg::kBoundarySamples) {
+      delayMicroseconds(field_cfg::kBoundarySampleMicros);
+    }
+  }
+
+  return highSamples >= field_cfg::kMinBoundaryHighSamples;
+}
+
 void enableWakeInterrupt()
 {
   // PA2 is fully asynchronous, so rising edge can wake from power-down.
@@ -416,56 +417,6 @@ void disableWakeInterrupt()
 }
 
 } // namespace field
-
-namespace em4100 {
-
-constexpr uint8_t kHeaderBits = 9;
-constexpr uint8_t kPayloadNibbles = 10;
-constexpr uint8_t kNibbleBits = 4;
-constexpr uint8_t kStopBits = 1;
-static_assert(kHeaderBits + kPayloadNibbles * (kNibbleBits + 1) + kNibbleBits + kStopBits ==
-              modulation_cfg::kFrameBits);
-
-void appendBit(Em4100Frame &frame, uint8_t &index, bool bit)
-{
-  frame.setBit(index++, bit);
-}
-
-void buildFrame(Em4100Frame &frame)
-{
-  const uint64_t payload = (static_cast<uint64_t>(tag_cfg::kCustomerCode) << 32) | tag_cfg::kSerialNumber;
-
-  frame.clear();
-  uint8_t bitIndex = 0;
-  uint8_t columnParity[kNibbleBits] = {};
-
-  for (uint8_t i = 0; i < kHeaderBits; ++i) {
-    appendBit(frame, bitIndex, true);
-  }
-
-  for (uint8_t nibbleIndex = 0; nibbleIndex < kPayloadNibbles; ++nibbleIndex) {
-    const uint8_t shift = (kPayloadNibbles - 1 - nibbleIndex) * kNibbleBits;
-    const uint8_t nibble = (payload >> shift) & 0x0F;
-    uint8_t rowParity = 0;
-
-    for (uint8_t column = 0; column < kNibbleBits; ++column) {
-      const bool bit = ((nibble >> (kNibbleBits - 1 - column)) & 0x01) != 0;
-      appendBit(frame, bitIndex, bit);
-      rowParity ^= bit;
-      columnParity[column] ^= bit;
-    }
-
-    appendBit(frame, bitIndex, rowParity != 0);
-  }
-
-  for (uint8_t column = 0; column < kNibbleBits; ++column) {
-    appendBit(frame, bitIndex, columnParity[column] != 0);
-  }
-
-  appendBit(frame, bitIndex, false);
-}
-
-} // namespace em4100
 
 namespace board_power {
 
@@ -523,12 +474,14 @@ void startTransmitting()
   g_runtime.transmitting = true;
   g_runtime.fieldMisses = 0;
   status_led::start();
+  modulator::start(kFrame);
 }
 
 void stopTransmittingAndSleep()
 {
   g_runtime.transmitting = false;
   g_runtime.fieldMisses = 0;
+  modulator::stop();
   status_led::fadeOutAndStop();
   sleep_control::untilFieldHigh();
 }
@@ -540,7 +493,6 @@ void setup()
   modulator::configureTimer();
   board_power::configureUnusedPins();
   status_led::configure();
-  em4100::buildFrame(g_frame);
   sei();
 }
 
@@ -555,9 +507,9 @@ void loop()
     startTransmitting();
   }
 
-  modulator::sendFrames(g_frame, field_cfg::kFramesPerCheck);
+  modulator::waitForFrame();
 
-  if (field::isPresent()) {
+  if (field::isPresentAtFrameBoundary()) {
     g_runtime.fieldMisses = 0;
     return;
   }
